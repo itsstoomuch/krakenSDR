@@ -12,6 +12,9 @@ Works with any IQ source (synthetic_source, heimdall_source, file_source)
 as long as they write (4, N) complex arrays to shared_data["rx_buffer"].
 """
 
+import logging
+import queue
+import socket
 import threading
 import time
 import numpy as np
@@ -22,6 +25,66 @@ from dsp.geometry   import build_az_grid, build_steering_table, load_cal, GPS_L1
 from dsp.music      import music_doa
 from dsp.mvdr       import mvdr_weights, beam_pattern
 from dsp.beamform   import apply_weights, null_depth_db, passband_gain_db
+
+log = logging.getLogger(__name__)
+
+
+class _UdpWriter:
+    """
+    Sends beamformed IQ to gnss-sdr Custom_UDP_Signal_Source (cfloat) via UDP
+    loopback at the natural 2.4 MSPS rate.
+
+    Large packets (8000 samples = 64 kB) reduce pcap overhead to 300 pkt/s.
+    A background sender thread paces using perf_counter deadlines.
+    Deadline is reset on the first packet and after any idle gap > 500 ms,
+    preventing the burst that would occur if deadline drifted while the queue
+    was empty.
+    """
+
+    _FS    = 2_400_000.0
+    _CHUNK = 8000             # samples per UDP packet — 64 kB, 300 pkt/s
+    _BYTES = _CHUNK * 8       # complex64 = 8 bytes/sample
+
+    def __init__(self, host: str = "127.0.0.1", port: int = 1234):
+        self._dest = (host, port)
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._sock.setblocking(False)
+        self._q = queue.Queue(maxsize=600)   # ~2 s of data; drop if DSP falls behind
+        self._t = threading.Thread(target=self._send_loop,
+                                   daemon=True, name="udp-iq-sender")
+        self._t.start()
+
+    def _send_loop(self):
+        chunk_s  = self._CHUNK / self._FS    # 0.003333 s per packet
+        deadline = None                       # set on first real packet
+
+        while True:
+            try:
+                pkt = self._q.get(timeout=1.0)
+            except queue.Empty:
+                deadline = None   # idle gap — reset so next burst isn't compressed
+                continue
+
+            now = time.perf_counter()
+            if deadline is None or (now - deadline) > 0.5:
+                deadline = now    # fresh start: don't try to catch up
+            elif now < deadline:
+                time.sleep(deadline - now)
+
+            try:
+                self._sock.sendto(pkt, self._dest)
+            except OSError:
+                pass
+
+            deadline += chunk_s
+
+    def write(self, data: np.ndarray):
+        raw = data.astype(np.complex64).tobytes()
+        for i in range(0, len(raw), self._BYTES):
+            try:
+                self._q.put_nowait(raw[i: i + self._BYTES])
+            except queue.Full:
+                pass   # drop oldest — gnss-sdr sees a gap, not a burst
 
 
 def _load_config(path="config.yaml") -> dict:
@@ -57,6 +120,7 @@ class RealtimeEngine:
         self.cfg         = _load_config(config_path)
         self._thread     = None
         self._last_buf   = None   # avoid reprocessing the same frame
+        self._fifo       = _UdpWriter()
 
         # Pre-build scan assets from config
         dsp   = self.cfg["dsp"]
@@ -111,6 +175,9 @@ class RealtimeEngine:
         if peaks is None or not self.shared_data.get("beamforming_active", True):
             # No jammer detected or AJ disabled — pass through raw sum
             _, spec_after = _power_spectrum(x_sum, self.fs, self.fc_mhz)
+            out = x_sum.astype(np.complex64)
+            self.shared_data["beamformed_iq"] = out
+            self._fifo.write(out)   # feed raw coherent sum to gnss-sdr
             latency = (time.perf_counter() - t0) * 1000
             self.shared_data.update({
                 "music_spectrum":  spec_music if spec_music is not None
@@ -141,6 +208,9 @@ class RealtimeEngine:
 
         # 5. Beamform
         y_bf = apply_weights(w, X)
+        out  = y_bf.astype(np.complex64)
+        self.shared_data["beamformed_iq"] = out
+        self._fifo.write(out)   # feed jammer-nulled signal to gnss-sdr
         _, spec_after = _power_spectrum(y_bf, self.fs, self.fc_mhz)
 
         # 6. Beam pattern for visualisation

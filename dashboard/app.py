@@ -31,6 +31,7 @@ from matplotlib.patches import Patch
 
 from iq_source.synthetic_source import SyntheticSource, shared_data, get_lock
 from pipeline.realtime import RealtimeEngine
+from gnss.nmea_monitor import start as start_nmea_monitor, get_state as gps_get_state
 
 # ── Palette ────────────────────────────────────────────────────────────────
 BG        = "#0d0d0d"
@@ -184,7 +185,7 @@ class AntiJamDashboard:
     # ── Top bar ────────────────────────────────────────────────────────────
 
     def _build_top_bar(self):
-        bar = tk.Frame(self.root, bg="#0a0a0a", height=38)
+        bar = tk.Frame(self.root, bg="#0a0a0a", height=52)
         bar.pack(fill="x", side="top")
         bar.pack_propagate(False)
 
@@ -194,16 +195,30 @@ class AntiJamDashboard:
 
         tk.Frame(bar, bg=SPINE_COL, width=1).pack(side="left", fill="y", pady=6)
 
-        self.status_lbl = tk.Label(bar, text="INITIALISING",
+        # ── Jammer status badge ────────────────────────────────────────────
+        self._status_frame = tk.Frame(bar, bg="#0a0a0a", padx=14, pady=6,
+                                      relief="flat", bd=0)
+        self._status_frame.pack(side="left", padx=4)
+
+        self._status_dot = tk.Label(self._status_frame, text="●",
+                                    bg="#0a0a0a", fg="#333333",
+                                    font=("DejaVu Sans Mono", 14))
+        self._status_dot.pack(side="left", padx=(0, 6))
+
+        self.status_lbl = tk.Label(self._status_frame, text="INITIALISING",
                                    bg="#0a0a0a", fg="#555555",
-                                   font=("DejaVu Sans Mono", 10, "bold"))
-        self.status_lbl.pack(side="left", padx=16)
+                                   font=("DejaVu Sans Mono", 12, "bold"))
+        self.status_lbl.pack(side="left")
+
+        self._doa_badge = tk.Label(self._status_frame, text="",
+                                   bg="#0a0a0a", fg=ACCENT_R,
+                                   font=("DejaVu Sans Mono", 11))
+        self._doa_badge.pack(side="left", padx=(10, 0))
 
         tk.Frame(bar, bg=SPINE_COL, width=1).pack(side="left", fill="y", pady=6)
 
         self._metric_lbls = {}
-        for key, label in [("doa", "DOA"), ("supp", "SUPPRESSION"),
-                            ("null", "NULL DEPTH"), ("lat", "LATENCY")]:
+        for key, label in [("supp", "SUPPRESSION"), ("null", "NULL DEPTH"), ("lat", "LATENCY")]:
             f = tk.Frame(bar, bg="#0a0a0a")
             f.pack(side="left", padx=14, pady=4)
             tk.Label(f, text=label, bg="#0a0a0a", fg="#444444",
@@ -212,6 +227,8 @@ class AntiJamDashboard:
                          font=("DejaVu Sans Mono", 10, "bold"))
             v.pack(anchor="w")
             self._metric_lbls[key] = v
+        # keep doa key for compat but route through badge
+        self._metric_lbls["doa"] = self._doa_badge
 
         self.aj_var = tk.BooleanVar(value=True)
         tk.Checkbutton(bar, text="ENABLE  AJ",
@@ -356,7 +373,7 @@ class AntiJamDashboard:
         self._ksdr_frame.pack(fill="x", padx=10, pady=2)
 
         for row_idx, (lbl, default) in enumerate([("Host", "localhost"),
-                                                   ("Port", "5555")]):
+                                                   ("Port", "5000")]):
             tk.Label(self._ksdr_frame, text=lbl, bg=CTRL_BG, fg=TEXT_COL,
                      font=("DejaVu Sans", 8), width=4, anchor="w"
                      ).grid(row=row_idx, column=0, sticky="w", pady=2)
@@ -401,6 +418,51 @@ class AntiJamDashboard:
                                    sticky="w", pady=(2, 0))
 
         _divider(inner)
+
+        _divider(inner)
+
+        # ── GPS STATUS ────────────────────────────────────────────────────
+        _section(inner, "GPS  RECEIVER")
+
+        gps_outer = tk.Frame(inner, bg="#0d1a0d", padx=8, pady=6,
+                             relief="flat", bd=0)
+        gps_outer.pack(fill="x", padx=8, pady=(0, 4))
+
+        # Status LED row
+        gps_led_row = tk.Frame(gps_outer, bg="#0d1a0d")
+        gps_led_row.pack(fill="x")
+        self._gps_dot = tk.Label(gps_led_row, text="●", bg="#0d1a0d",
+                                 fg="#333333",
+                                 font=("DejaVu Sans Mono", 14))
+        self._gps_dot.pack(side="left", padx=(0, 6))
+        self._gps_status_lbl = tk.Label(gps_led_row, text="NO DATA",
+                                        bg="#0d1a0d", fg="#555555",
+                                        font=("DejaVu Sans Mono", 9, "bold"))
+        self._gps_status_lbl.pack(side="left")
+
+        # Position row
+        self._gps_lat_lbl = tk.Label(gps_outer, text="Lat  —",
+                                     bg="#0d1a0d", fg="#555555",
+                                     font=("DejaVu Sans Mono", 8))
+        self._gps_lat_lbl.pack(anchor="w")
+        self._gps_lon_lbl = tk.Label(gps_outer, text="Lon  —",
+                                     bg="#0d1a0d", fg="#555555",
+                                     font=("DejaVu Sans Mono", 8))
+        self._gps_lon_lbl.pack(anchor="w")
+
+        # C/N0 row
+        cn0_row = tk.Frame(gps_outer, bg="#0d1a0d")
+        cn0_row.pack(fill="x", pady=(4, 0))
+        tk.Label(cn0_row, text="C/N0", bg="#0d1a0d", fg="#555555",
+                 font=("DejaVu Sans Mono", 7)).pack(side="left", padx=(0, 4))
+        self._gps_cn0_lbl = tk.Label(cn0_row, text="— dB-Hz",
+                                     bg="#0d1a0d", fg="#555555",
+                                     font=("DejaVu Sans Mono", 9, "bold"))
+        self._gps_cn0_lbl.pack(side="left")
+        self._gps_sats_lbl = tk.Label(cn0_row, text="",
+                                      bg="#0d1a0d", fg="#555555",
+                                      font=("DejaVu Sans Mono", 7))
+        self._gps_sats_lbl.pack(side="right")
 
         # ── JAMMER SIMULATION ─────────────────────────────────────────────
         _section(inner, "JAMMER  SIMULATION")
@@ -574,25 +636,38 @@ class AntiJamDashboard:
         lat  = sd.get("latency_ms",     0.0)
         aj   = sd.get("beamforming_active", True)
 
-        # Status bar
+        # ── Jammer status badge ────────────────────────────────────────────
         if doa is not None and aj:
-            self.status_lbl.config(text="AJ  ACTIVE", fg=ACCENT_G)
+            bg = "#0d2a0d"
+            self._status_frame.config(bg=bg)
+            self._status_dot.config(bg=bg, fg=ACCENT_G)
+            self.status_lbl.config(bg=bg, fg=ACCENT_G,
+                                   text="AJ  ACTIVE  —  JAMMER  NULLED")
+            self._doa_badge.config(bg=bg, fg=ACCENT_G,
+                                   text=f"@ {doa:.1f}°")
         elif doa is not None:
-            self.status_lbl.config(text="JAMMER  DETECTED  —  AJ  OFF", fg=ACCENT_R)
+            bg = "#2a0d0d"
+            self._status_frame.config(bg=bg)
+            self._status_dot.config(bg=bg, fg=ACCENT_R)
+            self.status_lbl.config(bg=bg, fg=ACCENT_R,
+                                   text="▲  JAMMER  DETECTED  —  AJ  OFF")
+            self._doa_badge.config(bg=bg, fg=ACCENT_R,
+                                   text=f"@ {doa:.1f}°")
         else:
-            self.status_lbl.config(text="MONITORING", fg="#555555")
+            bg = "#0a0a0a"
+            self._status_frame.config(bg=bg)
+            self._status_dot.config(bg=bg, fg="#333333")
+            self.status_lbl.config(bg=bg, fg="#555555",
+                                   text="●  MONITORING  —  No  Jammer  Detected")
+            self._doa_badge.config(bg=bg, fg="#555555", text="")
 
-        self._metric_lbls["doa"].config(
-            text=f"{doa:.1f}°" if doa is not None else "—",
-            fg=ACCENT_R if doa is not None else TEXT_COL,
-        )
         self._metric_lbls["supp"].config(
             text=f"{supp:.1f} dB",
             fg=ACCENT_B if supp > 15 else TEXT_COL,
         )
         self._metric_lbls["null"].config(
             text=f"{nd:.1f} dB",
-            fg=ACCENT_G if nd < -30 else TEXT_COL,
+            fg=ACCENT_G if nd > 30 else TEXT_COL,
         )
         self._metric_lbls["lat"].config(text=f"{lat:.1f} ms")
 
@@ -665,6 +740,46 @@ class AntiJamDashboard:
         self.ln_null_h.set_data(xs, self._null_hist)
         self.ax4.set_xlim(0, max(HISTORY_LEN, len(xs)))
 
+        # ── GPS status panel ───────────────────────────────────────────────
+        gs = gps_get_state()
+        status  = gs["status"]
+        gps_fix = gs["fix"]
+        cn0     = gs["cn0_max"]
+        n_sats  = gs["n_sats"]
+
+        if gps_fix:
+            dot_col  = ACCENT_G
+            stat_col = ACCENT_G
+            bg_col   = "#0d2a0d"
+            lat_txt  = f"Lat  {gs['lat']:+.6f}°"
+            lon_txt  = f"Lon  {gs['lon']:+.6f}°"
+        elif status == "ACQUIRING":
+            dot_col  = ACCENT_Y
+            stat_col = ACCENT_Y
+            bg_col   = "#1a1a0d"
+            lat_txt  = "Lat  acquiring…"
+            lon_txt  = "Lon  acquiring…"
+        else:
+            dot_col  = "#333333"
+            stat_col = "#555555"
+            bg_col   = "#0d1a0d"
+            lat_txt  = "Lat  —"
+            lon_txt  = "Lon  —"
+
+        cn0_col = ACCENT_G if cn0 > 35 else (ACCENT_Y if cn0 > 25 else ACCENT_R if cn0 > 0 else "#555555")
+        cn0_txt = f"{cn0:.0f} dB-Hz" if cn0 > 0 else "— dB-Hz"
+
+        self._gps_dot.config(       fg=dot_col,  bg=bg_col)
+        self._gps_status_lbl.config(fg=stat_col, bg=bg_col, text=status)
+        self._gps_lat_lbl.config(   fg=stat_col, bg=bg_col, text=lat_txt)
+        self._gps_lon_lbl.config(   fg=stat_col, bg=bg_col, text=lon_txt)
+        self._gps_cn0_lbl.config(   fg=cn0_col,  bg=bg_col, text=cn0_txt)
+        self._gps_sats_lbl.config(  bg=bg_col,
+                                    text=f"{n_sats} sv" if n_sats > 0 else "")
+        for w in (self._gps_dot, self._gps_status_lbl, self._gps_lat_lbl,
+                  self._gps_lon_lbl, self._gps_cn0_lbl, self._gps_sats_lbl):
+            w.master.config(bg=bg_col)
+
         self.canvas.draw_idle()
         self._schedule_update()
 
@@ -676,6 +791,8 @@ def main():
     parser.add_argument("--jnr",   type=float, default=30.0)
     parser.add_argument("--sweep", type=float, default=8.0)
     args = parser.parse_args()
+
+    start_nmea_monitor()   # tails /tmp/gnss_nmea.nmea in background
 
     src = SyntheticSource(jnr_db=args.jnr, sweep_rate=args.sweep)
     src.start()

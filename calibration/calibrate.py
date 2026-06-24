@@ -415,8 +415,8 @@ def main():
     )
     parser.add_argument("--host", default="localhost",
                         help="Heimdall DAQ host (default: localhost)")
-    parser.add_argument("--port", type=int, default=5555,
-                        help="Heimdall DAQ port (default: 5555)")
+    parser.add_argument("--port", type=int, default=5000,
+                        help="Heimdall DAQ port (default: 5000)")
     args = parser.parse_args()
 
     print("─" * 60)
