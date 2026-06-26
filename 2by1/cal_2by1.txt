@@ -1,0 +1,4 @@
+# KrakenSDR 2-antenna phase calibration
+# ch1 phase offset relative to ch0, degrees
+# timestamp: 2026-06-25T14:26:20   SNR: 80.2 dB   std: 3.85 deg   frames: 30
+34.776173
